@@ -1,14 +1,14 @@
 import "server-only";
 
-import type { Ecomoda } from "../core/ecomoda.js";
-import type { LoginCredentials, RateLimited } from "../core/types.js";
+import type { AuthBackend } from "../core/backend.js";
+import type { RateLimited } from "../core/types.js";
 import type { CookieJar } from "./cookie-jar.js";
-import { logEcomodaError } from "./log-ecomoda-error.js";
+import { logServiceError } from "./log-service-error.js";
 import { startActivity } from "./session-activity.js";
 import type { SessionCookies } from "./session-cookies.js";
 
-// Lo que usan las Server Actions: llama a Ecomoda, guarda las cookies que
-// tocan y dice qué pasó. Los resultados nunca llevan tokens, así que la action
+// Lo que usan las Server Actions: llama al backend, guarda las cookies
+// que tocan y dice qué pasó. Los resultados nunca llevan tokens, así que la action
 // puede devolverlos a la pantalla. A dónde redirigir lo decide cada proyecto.
 
 export type LoginOutcome =
@@ -17,6 +17,7 @@ export type LoginOutcome =
   | { readonly kind: "password-change-required" }
   | { readonly kind: "invalid-credentials" }
   | { readonly kind: "locked" }
+  | { readonly kind: "rejected"; readonly reason: string }
   | RateLimited
   | { readonly kind: "unavailable" };
 
@@ -38,19 +39,21 @@ export type ChangePasswordOutcome =
   | RateLimited
   | { readonly kind: "unavailable" };
 
-export function createSignIn<Portal extends string>(
-  ecomoda: Pick<Ecomoda<Portal>, "login" | "verifyMfa" | "changePassword">,
+export function createSignIn<Credentials>(
+  backend: Pick<
+    AuthBackend<Credentials>,
+    "login" | "verifyMfa" | "changePassword"
+  >,
   cookies: SessionCookies,
 ) {
   async function login(
     jar: CookieJar,
-    credentials: LoginCredentials<Portal>,
+    credentials: Credentials,
   ): Promise<LoginOutcome> {
     try {
-      const result = await ecomoda.login(
-        credentials,
-        cookies.getOrCreateDeviceId(jar),
-      );
+      const result = await backend.login(credentials, {
+        deviceId: cookies.getOrCreateDeviceId(jar),
+      });
 
       switch (result.kind) {
         case "authenticated":
@@ -70,7 +73,7 @@ export function createSignIn<Portal extends string>(
           return result;
       }
     } catch (error) {
-      logEcomodaError(error);
+      logServiceError(error);
 
       return { kind: "unavailable" };
     }
@@ -80,16 +83,16 @@ export function createSignIn<Portal extends string>(
     jar: CookieJar,
     code: string,
   ): Promise<VerifyMfaOutcome> {
+    if (!backend.verifyMfa) throw notImplemented("verifyMfa");
+
     const challengeToken = cookies.readMfaToken(jar);
 
     if (!challengeToken) return { kind: "no-challenge" };
 
     try {
-      const result = await ecomoda.verifyMfa(
-        challengeToken,
-        code,
-        cookies.getOrCreateDeviceId(jar),
-      );
+      const result = await backend.verifyMfa(challengeToken, code, {
+        deviceId: cookies.getOrCreateDeviceId(jar),
+      });
 
       switch (result.kind) {
         case "authenticated":
@@ -106,7 +109,7 @@ export function createSignIn<Portal extends string>(
           return result;
       }
     } catch (error) {
-      logEcomodaError(error);
+      logServiceError(error);
 
       return { kind: "unavailable" };
     }
@@ -117,12 +120,14 @@ export function createSignIn<Portal extends string>(
     currentPassword: string,
     newPassword: string,
   ): Promise<ChangePasswordOutcome> {
+    if (!backend.changePassword) throw notImplemented("changePassword");
+
     const accessToken = cookies.readPasswordChangeToken(jar);
 
     if (!accessToken) return { kind: "expired" };
 
     try {
-      const result = await ecomoda.changePassword(
+      const result = await backend.changePassword(
         accessToken,
         currentPassword,
         newPassword,
@@ -133,11 +138,15 @@ export function createSignIn<Portal extends string>(
 
       return result;
     } catch (error) {
-      logEcomodaError(error);
+      logServiceError(error);
 
       return { kind: "unavailable" };
     }
   }
 
   return { login, verifyMfa, changePassword };
+}
+
+function notImplemented(method: string): Error {
+  return new Error(`createAuth: el backend no tiene ${method}`);
 }

@@ -6,6 +6,7 @@ import type { RequestSession, SessionEndReason } from "./session.js";
 export type AuthProxyOptions = {
   readonly loginPath: string;
   readonly publicPaths: readonly string[];
+  readonly unavailableMessage?: string;
   readonly resolveRequestSession: (
     request: NextRequest,
   ) => Promise<RequestSession>;
@@ -20,6 +21,7 @@ function noStore(response: NextResponse): NextResponse {
 export function createAuthProxy({
   loginPath,
   publicPaths,
+  unavailableMessage = "Servicio no disponible. Intenta de nuevo.",
   resolveRequestSession,
 }: AuthProxyOptions) {
   // El login siempre es público: si no, redirigiría a sí mismo sin fin.
@@ -61,7 +63,7 @@ export function createAuthProxy({
       case "unavailable":
         return noStore(
           session.applyCookies(
-            new NextResponse("Servicio no disponible. Intenta de nuevo.", {
+            new NextResponse(unavailableMessage, {
               status: 503,
               headers: { "Retry-After": "5" },
             }),

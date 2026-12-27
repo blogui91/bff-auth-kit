@@ -3,8 +3,8 @@ import type {
   PasswordChangeSession,
   Session,
 } from "../core/types.js";
-import type { TokenVerification } from "../next/access-token.js";
 import type { CookieJar, CookieOptions } from "../next/cookie-jar.js";
+import type { TokenVerification } from "../next/jwt-verifier.js";
 import type {
   SessionActivity,
   SessionLimits,
@@ -14,16 +14,19 @@ import {
   encodeActivity,
 } from "../next/session-cookies.js";
 
-// La configuración de Terramoda: 5 minutos de inactividad y 8 horas máximo.
+// 5 minutos de inactividad y 8 horas máximo.
 export const LIMITS: SessionLimits = {
   idleSeconds: 5 * 60,
   absoluteSeconds: 8 * 60 * 60,
 };
 
-export const testCookies = createSessionCookies("tm", LIMITS);
+export const testCookies = createSessionCookies("app", LIMITS);
 export const AUTH_COOKIE = testCookies.names;
 
-export type TestRole = "admin" | "employee";
+export type TestUser = {
+  readonly id: string;
+  readonly role: "admin" | "member";
+};
 
 export const NOW = new Date("2026-01-01T09:00:00.000Z");
 
@@ -63,12 +66,12 @@ export function anActivity(
 
 export function aValidVerification(
   overrides: Partial<
-    Extract<TokenVerification<TestRole>, { status: "valid" }>
+    Extract<TokenVerification<TestUser>, { status: "valid" }>
   > = {},
-): TokenVerification<TestRole> {
+): TokenVerification<TestUser> {
   return {
     status: "valid",
-    user: { id: "user-1", role: "employee" },
+    user: { id: "user-1", role: "member" },
     expiresAt: after(NOW, 15 * 60),
     ...overrides,
   };

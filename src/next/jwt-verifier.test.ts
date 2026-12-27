@@ -1,5 +1,6 @@
 import {
   createLocalJWKSet,
+  errors,
   exportJWK,
   generateKeyPair,
   importJWK,
@@ -7,15 +8,7 @@ import {
   type JWTPayload,
   SignJWT,
 } from "jose";
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 const keyset = vi.hoisted(() => ({
   current: undefined as undefined | ((...args: unknown[]) => unknown),
@@ -33,17 +26,28 @@ vi.mock("jose", async (importOriginal) => {
   };
 });
 
-import { createAccessTokenVerifier } from "./access-token.js";
+import { AuthServiceError } from "../core/backend.js";
+import { createJwtVerifier, type JwtVerifierOptions } from "./jwt-verifier.js";
 
-const verifyAccessToken = createAccessTokenVerifier({
-  Admin: "admin",
-  User: "employee",
-});
+type User = { id: string; role: string };
 
-const ISSUER = "http://127.0.0.1:4010/spokes/terramoda";
-const AUDIENCE = "terramoda-core-api";
+const ISSUER = "https://auth.example.com";
+const AUDIENCE = "example-api";
+
+const options: JwtVerifierOptions<User> = {
+  getConfig: () => ({
+    jwksUrl: "https://auth.example.com/jwks.json",
+    issuer: ISSUER,
+    audience: AUDIENCE,
+  }),
+  toUser: ({ sub, role }) =>
+    sub && (role === "admin" || role === "member") ? { id: sub, role } : null,
+};
+
+const verifyAccessToken = createJwtVerifier(options);
 
 let signingKey: CryptoKey;
+let publicKey: CryptoKey;
 let otherKey: CryptoKey;
 let rs384Key: CryptoKey;
 
@@ -61,9 +65,7 @@ async function sign(
   } = {},
 ): Promise<string> {
   const jwt = new SignJWT({
-    role: "User",
-    tid: "terramoda",
-    token_type: "user_session",
+    role: "member",
     ...claims,
   })
     .setProtectedHeader({ alg: options.alg ?? "RS256", kid: "key-1" })
@@ -90,6 +92,7 @@ describe("verifyAccessToken", () => {
     };
 
     signingKey = pair.privateKey;
+    publicKey = pair.publicKey;
     otherKey = other.privateKey;
     rs384Key = (await importJWK(
       await exportJWK(pair.privateKey),
@@ -98,43 +101,32 @@ describe("verifyAccessToken", () => {
     keyset.current = createLocalJWKSet({ keys: [publicJwk] }) as never;
   });
 
-  beforeEach(() => {
-    vi.stubEnv("AUTH_SERVICE_URL", "http://127.0.0.1:4010");
-    vi.stubEnv("AUTH_ECOMODA_SPOKE_CODE", "terramoda");
-    vi.stubEnv("AUTH_ECOMODA_ISSUER", "http://127.0.0.1:4010");
-    vi.stubEnv("AUTH_ECOMODA_AUDIENCE", AUDIENCE);
-  });
-
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
-
   const verify = (token: string) => verifyAccessToken(token);
 
-  it("acepta un token válido y expone solo id, rol y vencimiento", async () => {
+  it("acepta un token válido y devuelve el usuario que arma toUser", async () => {
     const expiresAt = nowSeconds() + 900;
 
     const result = await verify(await sign({}, { expiresAt }));
 
     expect(result).toEqual({
       status: "valid",
-      user: { id: "user-1", role: "employee" },
+      user: { id: "user-1", role: "member" },
       expiresAt: new Date(expiresAt * 1000),
     });
   });
 
-  it("traduce role Admin a admin", async () => {
-    const result = await verify(await sign({ role: "Admin" }));
+  it("acepta varios emisores y audiencias", async () => {
+    const verifyMany = createJwtVerifier({
+      ...options,
+      getConfig: () => ({
+        jwksUrl: "https://auth.example.com/jwks.json",
+        issuer: [ISSUER, "https://otro.example.com"],
+        audience: ["otra-api", AUDIENCE],
+      }),
+    });
+    const token = await sign({}, { issuer: "https://otro.example.com" });
 
-    expect(result).toMatchObject({ status: "valid", user: { role: "admin" } });
-  });
-
-  it("acepta el emisor base de Ecomoda además del emisor del spoke", async () => {
-    const result = await verify(
-      await sign({}, { issuer: "http://127.0.0.1:4010" }),
-    );
-
-    expect(result.status).toBe("valid");
+    expect(await verifyMany(token)).toMatchObject({ status: "valid" });
   });
 
   it("distingue un token expirado de uno inválido", async () => {
@@ -148,14 +140,8 @@ describe("verifyAccessToken", () => {
   it.each([
     ["una audiencia distinta", { audience: "otra-api" }, {}],
     ["un emisor desconocido", { issuer: "https://evil.example.com" }, {}],
-    ["otro tenant", {}, { tid: "otro" }],
-    ["otro tipo de token", {}, { token_type: "mfa_challenge" }],
-    ["un rol desconocido", {}, { role: "Root" }],
-    ["sin rol", {}, { role: undefined }],
-    ["un rol que es una propiedad heredada", {}, { role: "constructor" }],
-    ["un rol que no es texto", {}, { role: ["User"] }],
-    ["contraseña temporal pendiente", {}, { pwd_change_required: true }],
-    ["sin sujeto", { subject: null }, {}],
+    ["claims que toUser rechaza", {}, { role: "root" }],
+    ["sin sujeto, si toUser lo exige", { subject: null }, {}],
     ["sin vencimiento", { expiresAt: null }, {}],
   ] as const)("marca como inválido un token con %s", async (_name, options, claims) => {
     const result = await verify(await sign({ ...claims }, { ...options }));
@@ -177,9 +163,7 @@ describe("verifyAccessToken", () => {
 
   it("marca como inválido un token HS256 firmado con un secreto compartido", async () => {
     const token = await new SignJWT({
-      role: "User",
-      tid: "terramoda",
-      token_type: "user_session",
+      role: "member",
     })
       .setProtectedHeader({ alg: "HS256" })
       .setIssuer(ISSUER)
@@ -198,9 +182,7 @@ describe("verifyAccessToken", () => {
       iss: ISSUER,
       aud: AUDIENCE,
       sub: "user-1",
-      role: "User",
-      tid: "terramoda",
-      token_type: "user_session",
+      role: "member",
       exp: nowSeconds() + 900,
     })}.`;
 
@@ -213,5 +195,81 @@ describe("verifyAccessToken", () => {
     "a.b.c",
   ])("marca como inválido el valor mal formado %j", async (token) => {
     expect(await verify(token)).toEqual({ status: "invalid" });
+  });
+
+  it("acepta otro algoritmo solo si el proyecto lo pide", async () => {
+    const token = await sign({}, { key: rs384Key, alg: "RS384" });
+    const original = keyset.current;
+    const jwk = { ...(await exportJWK(publicKey)), kid: "key-1" };
+    keyset.current = createLocalJWKSet({ keys: [jwk] }) as never;
+
+    try {
+      const verifyRs384 = createJwtVerifier({
+        ...options,
+        algorithms: ["RS384"],
+      });
+
+      expect(await verifyRs384(token)).toMatchObject({ status: "valid" });
+    } finally {
+      keyset.current = original;
+    }
+  });
+
+  it.each([
+    ["la descarga falla", new TypeError("fetch failed")],
+    ["se agota el tiempo", new errors.JWKSTimeout()],
+    ["la respuesta no son llaves", new errors.JWKSInvalid()],
+  ])("lanza AuthServiceError, en lugar de invalidar el token, cuando %s", async (_name, failure) => {
+    const original = keyset.current;
+    keyset.current = () => Promise.reject(failure);
+
+    try {
+      await expect(verify(await sign())).rejects.toBeInstanceOf(
+        AuthServiceError,
+      );
+    } finally {
+      keyset.current = original;
+    }
+  });
+
+  it("marca como inválido un token firmado con una llave que no está publicada", async () => {
+    const original = keyset.current;
+    keyset.current = () => Promise.reject(new errors.JWKSNoMatchingKey());
+
+    try {
+      expect(await verify(await sign())).toEqual({ status: "invalid" });
+    } finally {
+      keyset.current = original;
+    }
+  });
+
+  // jose no revisa el emisor ni la audiencia si llegan sin valor: una variable
+  // de entorno faltante aceptaría tokens de cualquiera.
+  it.each([
+    ["issuer", { issuer: undefined }],
+    ["issuer", { issuer: "" }],
+    ["issuer", { issuer: [] }],
+    ["audience", { audience: undefined }],
+    ["audience", { audience: ["example-api", ""] }],
+    ["jwksUrl", { jwksUrl: undefined }],
+    ["jwksUrl", { jwksUrl: "http://auth.example.com/jwks.json" }],
+  ])("falla si %s no está bien configurado (%#)", async (name, wrong) => {
+    const misconfigured = createJwtVerifier({
+      ...options,
+      getConfig: () => ({ ...options.getConfig(), ...wrong }),
+    });
+
+    await expect(misconfigured(await sign())).rejects.toThrow(name);
+  });
+
+  it("no esconde un error dentro de toUser", async () => {
+    const buggy = createJwtVerifier({
+      ...options,
+      toUser: () => {
+        throw new TypeError("bug");
+      },
+    });
+
+    await expect(buggy(await sign())).rejects.toBeInstanceOf(TypeError);
   });
 });

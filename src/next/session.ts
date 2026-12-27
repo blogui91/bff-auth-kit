@@ -1,14 +1,11 @@
 import "server-only";
 
 import type { NextRequest, NextResponse } from "next/server";
+import type { SessionTokens } from "../core/backend.js";
 import type { RefreshResult } from "../core/types.js";
-import type {
-  AuthenticatedUser,
-  TokenVerification,
-  VerifyAccessToken,
-} from "./access-token.js";
 import { type CookieJar, proxyCookieJar } from "./cookie-jar.js";
-import { logEcomodaError } from "./log-ecomoda-error.js";
+import type { TokenVerification, VerifyAccessToken } from "./jwt-verifier.js";
+import { logServiceError } from "./log-service-error.js";
 import type { Refresh } from "./refresh-once.js";
 import {
   checkActivity,
@@ -20,11 +17,17 @@ import type { SessionCookies } from "./session-cookies.js";
 // Si al access token le queda un minuto o menos, se renueva antes de usarlo.
 const REFRESH_MARGIN_MS = 60_000;
 
-export type SessionEndReason = "idle" | "absolute" | "invalid" | "rejected";
+// "expired": venció el access token y no hay con qué renovarlo.
+export type SessionEndReason =
+  | "idle"
+  | "absolute"
+  | "expired"
+  | "invalid"
+  | "rejected";
 
-export type SessionResolution<Role extends string = string> =
+export type SessionResolution<User = unknown> =
   | { readonly kind: "anonymous" }
-  | { readonly kind: "authenticated"; readonly user: AuthenticatedUser<Role> }
+  | { readonly kind: "authenticated"; readonly user: User }
   | { readonly kind: "ended"; readonly reason: SessionEndReason }
   | { readonly kind: "unavailable" };
 
@@ -34,33 +37,39 @@ export type RequestSession = {
   applyCookies(response: NextResponse): NextResponse;
 };
 
+export type CurrentSession<User> = {
+  readonly user: User;
+  readonly accessToken: string;
+};
+
 type ResolveOptions = {
   readonly now?: Date;
   readonly countsAsActivity?: boolean;
 };
 
-export type SessionParts<Role extends string> = {
+export type SessionParts<User> = {
   readonly cookies: SessionCookies;
   readonly limits: SessionLimits;
-  readonly verifyAccessToken: VerifyAccessToken<Role>;
-  readonly refreshOnce: Refresh;
-  readonly logout: (refreshToken: string) => Promise<void>;
+  readonly verifyAccessToken: VerifyAccessToken<User>;
+  // Solo si el backend los tiene.
+  readonly refreshOnce?: Refresh;
+  readonly logout?: (tokens: SessionTokens) => Promise<void>;
 };
 
-export function createSession<Role extends string>({
+export function createSession<User>({
   cookies,
   limits,
   verifyAccessToken,
   refreshOnce,
   logout,
-}: SessionParts<Role>) {
+}: SessionParts<User>) {
   // Decide si la petición tiene una sesión válida. Lo usa el proxy en cada
   // petición: revisa inactividad y duración máxima, verifica el access token y
   // lo renueva cuando hace falta. Escribe en el jar las cookies que cambien.
   async function resolveSession(
     jar: CookieJar,
     { now = new Date(), countsAsActivity = true }: ResolveOptions = {},
-  ): Promise<SessionResolution<Role>> {
+  ): Promise<SessionResolution<User>> {
     const stored = cookies.readSessionCookies(jar);
 
     if (!stored.accessToken && !stored.refreshToken && !stored.activity) {
@@ -79,65 +88,94 @@ export function createSession<Role extends string>({
       ? touchActivity(stored.activity, now)
       : stored.activity;
 
-    const current: TokenVerification<Role> = stored.accessToken
-      ? await verifyAccessToken(stored.accessToken)
-      : { status: "expired" };
-
-    if (current.status === "invalid") return endWith(jar, "invalid");
-
-    if (
-      current.status === "valid" &&
-      current.expiresAt.getTime() - now.getTime() > REFRESH_MARGIN_MS
-    ) {
+    // La sesión sigue con el token que ya tiene.
+    const stayWith = (user: User): SessionResolution<User> => {
       if (countsAsActivity) cookies.saveActivityCookie(jar, activity);
 
-      return { kind: "authenticated", user: current.user };
+      return { kind: "authenticated", user };
+    };
+
+    const current = stored.accessToken
+      ? await verify(stored.accessToken)
+      : ({ status: "expired" } as const);
+
+    if (current.status === "unavailable") return { kind: "unavailable" };
+    if (current.status === "invalid") return endWith(jar, "invalid");
+
+    const canRefresh = refreshOnce && stored.refreshToken;
+
+    if (current.status === "valid") {
+      const expiresSoon =
+        current.expiresAt !== undefined &&
+        current.expiresAt.getTime() - now.getTime() <= REFRESH_MARGIN_MS;
+
+      if (!expiresSoon || !canRefresh) return stayWith(current.user);
     }
 
-    if (!stored.refreshToken) return endWith(jar, "invalid");
+    if (!refreshOnce || !stored.refreshToken) return endWith(jar, "expired");
 
     let result: RefreshResult;
 
     try {
-      result = await refreshOnce(
-        stored.refreshToken,
-        cookies.getOrCreateDeviceId(jar),
-      );
+      result = await refreshOnce(stored.refreshToken, {
+        deviceId: cookies.getOrCreateDeviceId(jar),
+      });
     } catch (error) {
-      logEcomodaError(error);
+      logServiceError(error);
 
-      // Ecomoda no respondió. Si el token actual aún sirve, la sesión sigue; si
+      // El servicio no respondió. Si el token actual aún sirve, la sesión sigue; si
       // no, se avisa sin cerrar la sesión para que el usuario pueda reintentar.
-      if (current.status === "valid") {
-        if (countsAsActivity) cookies.saveActivityCookie(jar, activity);
-
-        return { kind: "authenticated", user: current.user };
-      }
-
-      return { kind: "unavailable" };
+      return current.status === "valid"
+        ? stayWith(current.user)
+        : { kind: "unavailable" };
     }
 
     if (result.kind === "rejected") return endWith(jar, "rejected");
 
-    // Lo que entrega Ecomoda se verifica igual que lo que trae el navegador.
-    const renewed = await verifyAccessToken(result.session.accessToken);
+    // Se guarda antes de verificar: el refresh anterior quizá ya no sirve, y si
+    // el servicio falla justo ahora se perdería la sesión.
+    cookies.saveSessionCookies(
+      jar,
+      {
+        ...result.session,
+        refreshToken: result.session.refreshToken ?? stored.refreshToken,
+      },
+      activity,
+    );
 
+    // Lo que entrega el servicio se verifica igual que lo que trae el navegador.
+    const renewed = await verify(result.session.accessToken);
+
+    if (renewed.status === "unavailable") return { kind: "unavailable" };
     if (renewed.status !== "valid") return endWith(jar, "invalid");
-
-    cookies.saveSessionCookies(jar, result.session, activity);
 
     return { kind: "authenticated", user: renewed.user };
   }
 
-  // Cierra la sesión en Ecomoda y borra las cookies. Las cookies se borran
-  // aunque Ecomoda falle: el usuario siempre sale.
+  // Que el servicio no pueda decir si el token sirve no significa que no sirva.
+  async function verify(
+    token: string,
+  ): Promise<TokenVerification<User> | { readonly status: "unavailable" }> {
+    try {
+      return await verifyAccessToken(token);
+    } catch (error) {
+      logServiceError(error);
+
+      return { status: "unavailable" };
+    }
+  }
+
+  // Cierra la sesión en el servicio y borra las cookies. Las cookies se borran
+  // aunque el servicio falle: el usuario siempre sale.
   async function endSession(jar: CookieJar): Promise<void> {
-    const { refreshToken } = cookies.readSessionCookies(jar);
+    const { accessToken, refreshToken } = cookies.readSessionCookies(jar);
 
     try {
-      if (refreshToken) await logout(refreshToken);
+      if (logout && (accessToken || refreshToken)) {
+        await logout({ accessToken, refreshToken });
+      }
     } catch (error) {
-      logEcomodaError(error);
+      logServiceError(error);
     } finally {
       cookies.clearSessionCookies(jar);
     }
@@ -146,7 +184,7 @@ export function createSession<Role extends string>({
   async function endWith(
     jar: CookieJar,
     reason: SessionEndReason,
-  ): Promise<SessionResolution<Role>> {
+  ): Promise<SessionResolution<User>> {
     await endSession(jar);
 
     return { kind: "ended", reason };
@@ -164,20 +202,27 @@ export function createSession<Role extends string>({
 
   // Para páginas y Server Actions: solo lee, no renueva ni escribe cookies (el
   // proxy ya lo hizo en esta petición). Cualquier duda devuelve null.
-  async function readCurrentUser(
+  async function readCurrentSession(
     jar: CookieJar,
     now: Date = new Date(),
-  ): Promise<AuthenticatedUser<Role> | null> {
+  ): Promise<CurrentSession<User> | null> {
     const { accessToken, activity } = cookies.readSessionCookies(jar);
 
     if (!accessToken || !activity) return null;
 
     if (checkActivity(activity, now, limits) !== "active") return null;
 
-    const verification = await verifyAccessToken(accessToken);
+    const verification = await verify(accessToken);
 
-    return verification.status === "valid" ? verification.user : null;
+    return verification.status === "valid"
+      ? { user: verification.user, accessToken }
+      : null;
   }
 
-  return { resolveSession, endSession, resolveRequestSession, readCurrentUser };
+  return {
+    resolveSession,
+    endSession,
+    resolveRequestSession,
+    readCurrentSession,
+  };
 }

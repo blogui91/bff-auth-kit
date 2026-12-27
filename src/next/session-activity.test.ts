@@ -83,7 +83,7 @@ describe("checkActivity", () => {
 });
 
 describe("límites configurables", () => {
-  it("usa los límites que recibe, no los de Terramoda", () => {
+  it("usa los límites que recibe, no unos fijos", () => {
     const limits = { idleSeconds: 60, absoluteSeconds: 120 };
     const activity = startActivity(START);
 

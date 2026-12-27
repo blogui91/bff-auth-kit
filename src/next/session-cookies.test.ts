@@ -7,6 +7,7 @@ import {
   aPasswordChangeSession,
   aSession,
   FakeCookieJar,
+  jarWith,
   LIMITS,
   NOW,
   TEST_SECRET,
@@ -262,5 +263,22 @@ describe("clearSessionCookies", () => {
 
     expect([...jar.deleted].sort()).toEqual([...SESSION_COOKIE_NAMES].sort());
     expect(jar.get(AUTH_COOKIE.device)).toBe("device-id");
+  });
+});
+
+describe("sesión sin refresh token", () => {
+  it("borra el refresh que hubiera de una sesión anterior", () => {
+    vi.stubEnv("AUTH_SESSION_SECRET", TEST_SECRET);
+    const jar = jarWith({ refreshToken: "refresh-viejo" });
+
+    testCookies.saveSessionCookies(
+      jar,
+      aSession({ refreshToken: undefined }),
+      anActivity(),
+    );
+
+    expect(jar.get(AUTH_COOKIE.access)).toBe("access-1");
+    expect(jar.get(AUTH_COOKIE.refresh)).toBeUndefined();
+    vi.unstubAllEnvs();
   });
 });

@@ -1,12 +1,12 @@
 {
-  "name": "@ecomoda/auth-kit",
-  "version": "0.1.0",
-  "description": "Autenticación contra Ecomoda para apps Next.js (BFF): sesión en cookies HttpOnly, MFA, cambio de contraseña y proxy.",
+  "name": "bff-auth-kit",
+  "version": "0.2.0",
+  "description": "Sesión segura para apps Next.js (patrón BFF) con cualquier servicio de autenticación: cookies HttpOnly, renovación, MFA, cambio de contraseña y proxy.",
   "private": true,
   "license": "UNLICENSED",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blogui91/ecomoda-auth-kit.git"
+    "url": "git+https://github.com/blogui91/bff-auth-kit.git"
   },
   "type": "module",
   "sideEffects": false,
@@ -37,8 +37,7 @@
   },
   "peerDependencies": {
     "next": "^16.0.0",
-    "react": "^19.0.0",
-    "zod": "^4.0.0"
+    "react": "^19.0.0"
   },
   "peerDependenciesMeta": {
     "next": {

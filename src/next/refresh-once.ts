@@ -1,12 +1,13 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
+import type { RequestContext } from "../core/backend.js";
 import type { RefreshResult } from "../core/types.js";
 
 // Si llegan varias peticiones a la vez con el mismo refresh token, se hace una
-// sola llamada a Ecomoda y todas comparten el resultado durante 10 s. Ecomoda
-// acepta cada refresh token una sola vez: sin esto, las demás peticiones
-// llegarían con un token ya usado y cerrarían la sesión.
+// sola llamada al servicio y todas comparten el resultado durante 10 s. Muchos
+// servicios aceptan cada refresh token una sola vez: sin esto, las demás
+// peticiones llegarían con un token ya usado y cerrarían la sesión.
 // El registro vive en la memoria del proceso; con varias instancias no se comparte.
 
 const RESULT_TTL_MS = 10_000;
@@ -18,7 +19,7 @@ type Flight = {
 
 export type Refresh = (
   refreshToken: string,
-  deviceId: string,
+  context: RequestContext,
 ) => Promise<RefreshResult>;
 
 // En globalThis porque Next puede cargar este módulo más de una vez.
@@ -44,16 +45,16 @@ export function createRefreshOnce(refresh: Refresh): Refresh {
 
   const flights = globalState.__authRefreshFlights;
 
-  return function refreshOnce(refreshToken, deviceId) {
+  return function refreshOnce(refreshToken, context) {
     sweep(flights, Date.now());
 
-    const key = flightKey(refreshToken, deviceId);
+    const key = flightKey(refreshToken, context.deviceId);
     const existing = flights.get(key);
 
     if (existing) return existing.promise;
 
     const flight: Flight = {
-      promise: refresh(refreshToken, deviceId),
+      promise: refresh(refreshToken, context),
       expiresAt: Number.POSITIVE_INFINITY,
     };
 

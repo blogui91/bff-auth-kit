@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthBackend } from "../core/backend.js";
 import {
   AUTH_COOKIE,
+  after,
+  anActivity,
   type FakeCookieJar,
   jarWith,
   TEST_SECRET,
+  type TestUser,
 } from "../test-support/fixtures.js";
 
 // El jar que vería la app (cookies() de Next).
@@ -22,32 +26,54 @@ vi.mock("./cookie-jar.js", async (importOriginal) => ({
 }));
 
 import { createAuth } from "./auth.js";
+import type { AuthOptions } from "./options.js";
 
-const options = {
-  appIds: { admin: "terramoda-web-admin", employee: "terramoda-web-app" },
-  roles: { Admin: "admin", User: "employee" },
-  publicPaths: ["/onboarding"],
-  cookiePrefix: "tm",
-  idleMinutes: 5,
-  maxHours: 8,
-} as const;
+type Credentials = { readonly email: string; readonly password: string };
 
-const fetchMock = vi.fn<typeof fetch>();
+// Una clase con estado propio: comprueba que createAuth no pierde el `this`.
+class MemoryBackend implements AuthBackend<Credentials> {
+  readonly calls: unknown[] = [];
+
+  async login(credentials: Credentials) {
+    this.calls.push(["login", credentials.email]);
+
+    return {
+      kind: "authenticated" as const,
+      session: {
+        accessToken: "access-1",
+        accessTokenExpiresAt: after(new Date(), 900),
+        refreshToken: "refresh-1",
+      },
+    };
+  }
+
+  async logout(tokens: unknown) {
+    this.calls.push(["logout", tokens]);
+  }
+}
+
+let backend: MemoryBackend;
+let options: AuthOptions<Credentials, TestUser>;
 
 beforeEach(() => {
-  vi.stubEnv("AUTH_SERVICE_URL", "http://127.0.0.1:4010");
-  vi.stubEnv("AUTH_ECOMODA_SPOKE_CODE", "terramoda");
-  vi.stubEnv("AUTH_ECOMODA_ISSUER", "http://127.0.0.1:4010");
-  vi.stubEnv("AUTH_ECOMODA_AUDIENCE", "terramoda-core-api");
   vi.stubEnv("AUTH_SESSION_SECRET", TEST_SECRET);
-  vi.stubGlobal("fetch", fetchMock);
-  fetchMock.mockReset();
   browser.jar = jarWith();
+  backend = new MemoryBackend();
+  options = {
+    backend,
+    verifyAccessToken: async (token) =>
+      token === "access-1"
+        ? { status: "valid", user: { id: "user-1", role: "admin" } }
+        : { status: "invalid" },
+    publicPaths: ["/sign-up"],
+    cookiePrefix: "app",
+    idleMinutes: 5,
+    maxHours: 8,
+  };
 });
 
 afterEach(() => {
   vi.unstubAllEnvs();
-  vi.unstubAllGlobals();
 });
 
 describe("createAuth", () => {
@@ -57,38 +83,52 @@ describe("createAuth", () => {
     expect(() => createAuth(options)).not.toThrow();
   });
 
-  it("login usa el app_id del proyecto y guarda la sesión en sus cookies", async () => {
-    fetchMock.mockResolvedValue(
-      Response.json({
-        access_token: "access-1",
-        expires_in: 900,
-        refresh_token: "refresh-1",
-        scope: "Admin",
-      }),
-    );
-
+  it("login usa el backend del proyecto y guarda la sesión en sus cookies", async () => {
     const outcome = await createAuth(options).login({
-      identifier: "+525500000001",
-      identifierType: "PHONE",
-      password: "Terramoda-Dev#2026",
-      portal: "admin",
+      email: "ana@example.com",
+      password: "secreta",
     });
 
     expect(outcome).toEqual({ kind: "authenticated" });
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
-      app_id: "terramoda-web-admin",
-    });
+    expect(backend.calls).toEqual([["login", "ana@example.com"]]);
     expect(browser.jar.get(AUTH_COOKIE.access)).toBe("access-1");
   });
 
-  it("logout revoca el refresh token y borra las cookies", async () => {
-    browser.jar = jarWith({ refreshToken: "refresh-1" });
-    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+  it("logout avisa al backend y borra las cookies", async () => {
+    browser.jar = jarWith({ accessToken: "a", refreshToken: "r" });
 
     await createAuth(options).logout();
 
-    expect(String(fetchMock.mock.calls[0][0])).toContain("/auth/logout");
+    expect(backend.calls).toEqual([
+      ["logout", { accessToken: "a", refreshToken: "r" }],
+    ]);
     expect(browser.jar.get(AUTH_COOKIE.refresh)).toBeUndefined();
+  });
+
+  it("con sesión entrega el usuario y el token para llamar a otras APIs", async () => {
+    browser.jar = jarWith({
+      accessToken: "access-1",
+      activity: anActivity(new Date()),
+    });
+    const auth = createAuth(options);
+
+    await expect(auth.getCurrentUser()).resolves.toEqual({
+      id: "user-1",
+      role: "admin",
+    });
+    await expect(auth.requireUser()).resolves.toMatchObject({ id: "user-1" });
+    await expect(auth.getAccessToken()).resolves.toBe("access-1");
+  });
+
+  it("nunca entrega un token que no pasó la verificación", async () => {
+    browser.jar = jarWith({
+      accessToken: "falso",
+      activity: anActivity(new Date()),
+    });
+    const auth = createAuth(options);
+
+    await expect(auth.getAccessToken()).resolves.toBeNull();
+    await expect(auth.getCurrentUser()).resolves.toBeNull();
   });
 
   it("requireUser manda al login configurado cuando no hay sesión", async () => {
@@ -100,35 +140,31 @@ describe("createAuth", () => {
     ).rejects.toThrow("REDIRECT:/entrar");
   });
 
-  it("los roles y portales quedan tipados con los del proyecto", () => {
+  it("las credenciales y el usuario quedan tipados con los del proyecto", () => {
     const auth = createAuth(options);
 
     type User = NonNullable<Awaited<ReturnType<typeof auth.getCurrentUser>>>;
+    type Input = Parameters<typeof auth.login>[0];
     const role: User["role"] = "admin";
     // @ts-expect-error "root" no es un rol de este proyecto
     const other: User["role"] = "root";
+    // @ts-expect-error este proyecto no entra con teléfono
+    const input: Input = { phone: "1", password: "x" };
 
-    expect([role, other]).toHaveLength(2);
+    expect([role, other, input]).toHaveLength(3);
   });
 
   it.each([
-    ["appIds vacío", { appIds: {} }],
-    ["un app_id vacío", { appIds: { admin: "" } }],
-    ["roles vacío", { roles: {} }],
-    ["una ruta sin /", { publicPaths: ["onboarding"] }],
-    ["una ruta que termina en /", { publicPaths: ["/onboarding/"] }],
+    ["una ruta sin /", { publicPaths: ["sign-up"] }],
+    ["una ruta que termina en /", { publicPaths: ["/sign-up/"] }],
     ["una ruta vacía", { publicPaths: [""] }],
     ["un login con query", { loginPath: "/login?x=1" }],
-    ["un prefijo con espacios", { cookiePrefix: "t m" }],
+    ["un prefijo con espacios", { cookiePrefix: "a b" }],
     ["un prefijo vacío", { cookiePrefix: "" }],
     ["inactividad en cero", { idleMinutes: 0 }],
     ["inactividad que no es número", { idleMinutes: Number.NaN }],
     ["una duración máxima menor que la inactividad", { maxHours: 0.01 }],
   ])("falla al arrancar con %s", (_name, wrong) => {
-    const invalid = { ...options, ...wrong } as Parameters<
-      typeof createAuth
-    >[0];
-
-    expect(() => createAuth(invalid)).toThrow(/^createAuth: /);
+    expect(() => createAuth({ ...options, ...wrong })).toThrow(/^createAuth: /);
   });
 });

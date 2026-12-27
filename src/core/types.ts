@@ -1,20 +1,12 @@
 // Tipos que comparten `core` y `next`. Los que llevan tokens (Session,
 // PasswordChangeSession, MfaChallenge) solo deben vivir en el servidor.
 
-export type IdentifierType = "PHONE" | "EMAIL" | "RFC" | "CURP" | "USERNAME";
-
-// `Portal` son las llaves de `appIds`: por dónde entra el usuario.
-export type LoginCredentials<Portal extends string = string> = {
-  readonly identifier: string;
-  readonly identifierType: IdentifierType;
-  readonly password: string;
-  readonly portal: Portal;
-};
-
 export type Session = {
   readonly accessToken: string;
   readonly accessTokenExpiresAt: Date;
-  readonly refreshToken: string;
+  // Sin él la sesión termina cuando vence el access token. Al renovar, si el
+  // backend no manda uno nuevo se conserva el anterior.
+  readonly refreshToken?: string;
 };
 
 // Sesión restringida: solo sirve para cambiar la contraseña.
@@ -42,6 +34,9 @@ export type LoginResult =
     }
   | { readonly kind: "invalid-credentials" }
   | { readonly kind: "locked" }
+  // Cualquier otro motivo propio del backend: "email-not-verified"…
+  // `reason` puede llegar a la pantalla: no pongas ahí datos sensibles.
+  | { readonly kind: "rejected"; readonly reason: string }
   | RateLimited;
 
 export type MfaVerifyResult =

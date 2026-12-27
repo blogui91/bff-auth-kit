@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EcomodaError } from "../core/ecomoda.js";
+import { AuthServiceError, type SessionTokens } from "../core/backend.js";
 import {
   AUTH_COOKIE,
   after,
@@ -12,16 +12,16 @@ import {
   LIMITS,
   NOW,
   TEST_SECRET,
-  type TestRole,
+  type TestUser,
   testCookies,
 } from "../test-support/fixtures.js";
-import type { VerifyAccessToken } from "./access-token.js";
+import type { VerifyAccessToken } from "./jwt-verifier.js";
 import type { Refresh } from "./refresh-once.js";
 import { createSession } from "./session.js";
 
-const verifyAccessToken = vi.fn<VerifyAccessToken<TestRole>>();
+const verifyAccessToken = vi.fn<VerifyAccessToken<TestUser>>();
 const refreshOnce = vi.fn<Refresh>();
-const logout = vi.fn<(refreshToken: string) => Promise<void>>();
+const logout = vi.fn<(tokens: SessionTokens) => Promise<void>>();
 const { readSessionCookies } = testCookies;
 const { resolveSession } = createSession({
   cookies: testCookies,
@@ -92,7 +92,10 @@ describe("resolveSession", () => {
         kind: "ended",
         reason: "idle",
       });
-      expect(logout).toHaveBeenCalledWith("refresh-1");
+      expect(logout).toHaveBeenCalledWith({
+        accessToken: "access-1",
+        refreshToken: "refresh-1",
+      });
       expect(wasCleared(jar)).toBe(true);
     });
   });
@@ -107,7 +110,10 @@ describe("resolveSession", () => {
 
       expect(result).toEqual({ kind: "ended", reason: "idle" });
       expect(verifyAccessToken).not.toHaveBeenCalled();
-      expect(logout).toHaveBeenCalledWith("refresh-1");
+      expect(logout).toHaveBeenCalledWith({
+        accessToken: "access-1",
+        refreshToken: "refresh-1",
+      });
       expect(readSessionCookies(jar).refreshToken).toBeNull();
     });
 
@@ -138,7 +144,7 @@ describe("resolveSession", () => {
 
       expect(result).toEqual({
         kind: "authenticated",
-        user: { id: "user-1", role: "employee" },
+        user: { id: "user-1", role: "member" },
       });
       expect(readSessionCookies(jar).activity).toEqual({
         startedAt: NOW,
@@ -198,7 +204,9 @@ describe("resolveSession", () => {
       const result = await resolveSession(jar, { now });
 
       expect(result.kind).toBe("authenticated");
-      expect(refreshOnce).toHaveBeenCalledWith("refresh-1", DEVICE_ID);
+      expect(refreshOnce).toHaveBeenCalledWith("refresh-1", {
+        deviceId: DEVICE_ID,
+      });
       expect(readSessionCookies(jar)).toMatchObject({
         accessToken: "access-2",
         refreshToken: "refresh-2",
@@ -258,21 +266,23 @@ describe("resolveSession", () => {
       const result = await resolveSession(jar, { now: after(NOW, 30) });
 
       expect(result.kind).toBe("authenticated");
-      expect(refreshOnce).toHaveBeenCalledWith("refresh-1", DEVICE_ID);
+      expect(refreshOnce).toHaveBeenCalledWith("refresh-1", {
+        deviceId: DEVICE_ID,
+      });
       expect(readSessionCookies(jar).accessToken).toBe("access-2");
     });
 
-    it("termina por 'invalid' si el token expiró y no hay refresh token", async () => {
+    it("termina por 'expired' si el token venció y no hay refresh token", async () => {
       const jar = jarWith({ accessToken: "access-1", activity: anActivity() });
       verifyAccessToken.mockResolvedValue({ status: "expired" });
 
       const result = await resolveSession(jar, { now: after(NOW, 30) });
 
-      expect(result).toEqual({ kind: "ended", reason: "invalid" });
+      expect(result).toEqual({ kind: "ended", reason: "expired" });
       expect(refreshOnce).not.toHaveBeenCalled();
     });
 
-    it("termina por 'rejected' y limpia la sesión cuando Ecomoda rechaza el refresh", async () => {
+    it("termina por 'rejected' y limpia la sesión cuando el servicio rechaza el refresh", async () => {
       const jar = jarWith(activeSession);
       verifyAccessToken.mockResolvedValue({ status: "expired" });
       refreshOnce.mockResolvedValue({ kind: "rejected" });
@@ -301,20 +311,109 @@ describe("resolveSession", () => {
     });
   });
 
-  describe("fallas transitorias de Ecomoda", () => {
+  describe("backend sin rotación o sin refresh", () => {
+    it("conserva el refresh token si el servicio no manda uno nuevo", async () => {
+      const jar = jarWith(activeSession);
+      verifyAccessToken
+        .mockResolvedValueOnce({ status: "expired" })
+        .mockResolvedValueOnce(aValidVerification());
+      refreshOnce.mockResolvedValue({
+        kind: "refreshed",
+        session: aSession({ accessToken: "access-2", refreshToken: undefined }),
+      });
+
+      await resolveSession(jar, { now: after(NOW, 30) });
+
+      expect(readSessionCookies(jar)).toMatchObject({
+        accessToken: "access-2",
+        refreshToken: "refresh-1",
+      });
+    });
+
+    it("sin refresh token usa el access token hasta su último minuto", async () => {
+      const jar = jarWith({ accessToken: "access-1", activity: anActivity() });
+      verifyAccessToken.mockResolvedValue(
+        aValidVerification({ expiresAt: after(NOW, 40) }),
+      );
+
+      const result = await resolveSession(jar, { now: after(NOW, 30) });
+
+      expect(result.kind).toBe("authenticated");
+      expect(jar.deleted).toEqual([]);
+    });
+
+    it("no renueva antes de tiempo si no se sabe cuándo vence el token", async () => {
+      const jar = jarWith(activeSession);
+      verifyAccessToken.mockResolvedValue(
+        aValidVerification({ expiresAt: undefined }),
+      );
+
+      const result = await resolveSession(jar, { now: after(NOW, 30) });
+
+      expect(result.kind).toBe("authenticated");
+      expect(refreshOnce).not.toHaveBeenCalled();
+    });
+
+    it("funciona sin refresh ni logout en el backend", async () => {
+      const minimal = createSession({
+        cookies: testCookies,
+        limits: LIMITS,
+        verifyAccessToken,
+      });
+      const jar = jarWith(activeSession);
+      verifyAccessToken.mockResolvedValue({ status: "expired" });
+
+      const result = await minimal.resolveSession(jar, { now: after(NOW, 30) });
+
+      expect(result).toEqual({ kind: "ended", reason: "expired" });
+      expect(wasCleared(jar)).toBe(true);
+    });
+  });
+
+  describe("fallas transitorias del servicio", () => {
+    it("no cierra la sesión si el servicio no pudo verificar el token", async () => {
+      const jar = jarWith(activeSession);
+      verifyAccessToken.mockRejectedValue(new AuthServiceError("sin llaves"));
+
+      const result = await resolveSession(jar, { now: after(NOW, 30) });
+
+      expect(result).toEqual({ kind: "unavailable" });
+      expect(untouched(jar)).toBe(true);
+      expect(logout).not.toHaveBeenCalled();
+    });
+
+    it("guarda los tokens nuevos aunque no se puedan verificar en ese momento", async () => {
+      const jar = jarWith(activeSession);
+      verifyAccessToken
+        .mockResolvedValueOnce({ status: "expired" })
+        .mockRejectedValueOnce(new AuthServiceError("sin llaves"));
+      refreshOnce.mockResolvedValue({
+        kind: "refreshed",
+        session: aSession({
+          accessToken: "access-2",
+          refreshToken: "refresh-2",
+        }),
+      });
+
+      const result = await resolveSession(jar, { now: after(NOW, 30) });
+
+      expect(result).toEqual({ kind: "unavailable" });
+      expect(readSessionCookies(jar).refreshToken).toBe("refresh-2");
+    });
+
     it("mantiene la sesión si el token actual aún es válido", async () => {
       const jar = jarWith(activeSession);
       const now = after(NOW, 120);
       verifyAccessToken.mockResolvedValue(
         aValidVerification({ expiresAt: after(now, 30) }),
       );
-      refreshOnce.mockRejectedValue(new EcomodaError("caído"));
+      refreshOnce.mockRejectedValue(new AuthServiceError("caído"));
 
       const result = await resolveSession(jar, { now });
 
       expect(result).toEqual({
         kind: "authenticated",
-        user: { id: "user-1", role: "employee" },
+        user: { id: "user-1", role: "member" },
       });
       expect(readSessionCookies(jar).refreshToken).toBe("refresh-1");
       expect(jar.optionsOf(AUTH_COOKIE.active)).toBeDefined();
@@ -324,7 +423,7 @@ describe("resolveSession", () => {
     it("devuelve unavailable sin cerrar la sesión si el token ya expiró", async () => {
       const jar = jarWith(activeSession);
       verifyAccessToken.mockResolvedValue({ status: "expired" });
-      refreshOnce.mockRejectedValue(new EcomodaError("caído"));
+      refreshOnce.mockRejectedValue(new AuthServiceError("caído"));
 
       const result = await resolveSession(jar, { now: after(NOW, 30) });
 
@@ -334,7 +433,7 @@ describe("resolveSession", () => {
       expect(logout).not.toHaveBeenCalled();
     });
 
-    it("vuelve a lanzar los errores que no son de Ecomoda", async () => {
+    it("vuelve a lanzar los errores que no son del servicio", async () => {
       const jar = jarWith(activeSession);
       verifyAccessToken.mockResolvedValue({ status: "expired" });
       refreshOnce.mockRejectedValue(new TypeError("bug"));

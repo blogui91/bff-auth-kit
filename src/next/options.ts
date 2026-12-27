@@ -1,32 +1,32 @@
+import type { AuthBackend } from "../core/backend.js";
+import type { VerifyAccessToken } from "./jwt-verifier.js";
 import type { SessionLimits } from "./session-activity.js";
 
-// Lo único propio de cada proyecto. Las URLs y el secreto van en variables de
-// entorno (config.ts), no aquí.
-export type AuthOptions<Role extends string, Portal extends string> = {
-  // Por dónde entra el usuario → app_id que Ecomoda espera.
-  readonly appIds: Readonly<Record<Portal, string>>;
-  // Rol de Ecomoda → rol de esta app. Un rol que no esté aquí no puede entrar.
-  readonly roles: Readonly<Record<string, Role>>;
+export type AuthOptions<Credentials, User> = {
+  // Cómo se habla con el servicio de autenticación.
+  readonly backend: AuthBackend<Credentials>;
+  // Quién es el usuario de un access token. Para JWT: createJwtVerifier.
+  readonly verifyAccessToken: VerifyAccessToken<User>;
   // Rutas que no piden sesión, con sus subrutas. El login ya es público.
   readonly publicPaths: readonly string[];
-  // Distinto en cada proyecto: "tm" → tm_access, tm_refresh…
+  // Distinto en cada proyecto: "app" → app_access, app_refresh…
   readonly cookiePrefix: string;
   readonly idleMinutes: number;
   readonly maxHours: number;
   // Por defecto "/login".
   readonly loginPath?: string;
+  // Texto del 503 cuando el servicio no responde y no se puede seguir.
+  readonly unavailableMessage?: string;
 };
 
-// Falla al arrancar, no cuando el primer usuario intente entrar.
-export function checkOptions(options: AuthOptions<string, string>): void {
-  const { appIds, roles, publicPaths, cookiePrefix, idleMinutes, maxHours } =
-    options;
+type Checked = Omit<
+  AuthOptions<never, unknown>,
+  "backend" | "verifyAccessToken"
+>;
 
-  if (Object.keys(appIds).length === 0) fail("appIds está vacío");
-  if (Object.values(appIds).some((id) => !id)) {
-    fail("appIds tiene un app_id vacío");
-  }
-  if (Object.keys(roles).length === 0) fail("roles está vacío");
+// Falla al arrancar, no cuando el primer usuario intente entrar.
+export function checkOptions(options: Checked): void {
+  const { publicPaths, cookiePrefix, idleMinutes, maxHours } = options;
 
   for (const path of [options.loginPath ?? "/login", ...publicPaths]) {
     if (!/^\/$|^(\/[^/?#]+)+$/.test(path)) {
@@ -46,7 +46,7 @@ export function checkOptions(options: AuthOptions<string, string>): void {
 }
 
 export function limitsFrom(
-  options: Pick<AuthOptions<string, string>, "idleMinutes" | "maxHours">,
+  options: Pick<Checked, "idleMinutes" | "maxHours">,
 ): SessionLimits {
   return {
     idleSeconds: Math.round(options.idleMinutes * 60),

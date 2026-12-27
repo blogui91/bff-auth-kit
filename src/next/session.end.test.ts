@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EcomodaError } from "../core/ecomoda.js";
+import { AuthServiceError, type SessionTokens } from "../core/backend.js";
 import {
   AUTH_COOKIE,
   anActivity,
@@ -7,16 +7,16 @@ import {
   jarWith,
   LIMITS,
   TEST_SECRET,
-  type TestRole,
+  type TestUser,
   testCookies,
 } from "../test-support/fixtures.js";
-import type { VerifyAccessToken } from "./access-token.js";
+import type { VerifyAccessToken } from "./jwt-verifier.js";
 import type { Refresh } from "./refresh-once.js";
 import { createSession } from "./session.js";
 
-const verifyAccessToken = vi.fn<VerifyAccessToken<TestRole>>();
+const verifyAccessToken = vi.fn<VerifyAccessToken<TestUser>>();
 const refreshOnce = vi.fn<Refresh>();
-const logout = vi.fn<(refreshToken: string) => Promise<void>>();
+const logout = vi.fn<(tokens: SessionTokens) => Promise<void>>();
 const { readSessionCookies } = testCookies;
 const { endSession } = createSession({
   cookies: testCookies,
@@ -56,18 +56,33 @@ afterEach(() => {
 });
 
 describe("endSession", () => {
-  it("revoca el refresh token en Ecomoda y borra las cookies", async () => {
+  it("revoca el refresh token en el servicio y borra las cookies", async () => {
     const jar = signedIn("refresh-1");
 
     await endSession(jar);
 
-    expect(logout).toHaveBeenCalledWith("refresh-1");
+    expect(logout).toHaveBeenCalledWith({
+      accessToken: "access-1",
+      refreshToken: "refresh-1",
+    });
     expect(wasCleared(jar)).toBe(true);
     expect(readSessionCookies(jar).refreshToken).toBeNull();
   });
 
-  it("borra las cookies sin llamar a Ecomoda si no hay refresh token", async () => {
+  it("avisa al servicio también cuando solo hay access token", async () => {
     const jar = signedIn();
+
+    await endSession(jar);
+
+    expect(logout).toHaveBeenCalledWith({
+      accessToken: "access-1",
+      refreshToken: null,
+    });
+    expect(wasCleared(jar)).toBe(true);
+  });
+
+  it("borra las cookies sin llamar al servicio si no hay tokens", async () => {
+    const jar = jarWith({ activity: anActivity() });
 
     await endSession(jar);
 
@@ -84,9 +99,9 @@ describe("endSession", () => {
     expect(jar.get(AUTH_COOKIE.device)).toBeDefined();
   });
 
-  it("borra las cookies aunque Ecomoda no responda", async () => {
+  it("borra las cookies aunque el servicio no responda", async () => {
     const jar = signedIn("refresh-1");
-    logout.mockRejectedValue(new EcomodaError("caído"));
+    logout.mockRejectedValue(new AuthServiceError("caído"));
 
     await expect(endSession(jar)).resolves.toBeUndefined();
 
@@ -96,7 +111,7 @@ describe("endSession", () => {
 
   it("registra solo el nombre y el mensaje del error, nunca la causa", async () => {
     logout.mockRejectedValue(
-      new EcomodaError("caído", { cause: new Error("refresh-1 secreto") }),
+      new AuthServiceError("caído", { cause: new Error("refresh-1 secreto") }),
     );
 
     await endSession(signedIn("refresh-1"));

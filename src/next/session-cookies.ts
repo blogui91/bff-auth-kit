@@ -1,15 +1,14 @@
 import "server-only";
 
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
 import type {
   MfaChallenge,
   PasswordChangeSession,
   Session,
 } from "../core/types.js";
-import { getSessionSecret } from "./config.js";
 import { baseCookieOptions, type CookieJar } from "./cookie-jar.js";
 import type { SessionActivity, SessionLimits } from "./session-activity.js";
+import { getSessionSecret } from "./session-secret.js";
 import { signValue, verifySignedValue } from "./signed-value.js";
 
 // Todas las cookies de la sesión. Son HttpOnly: el navegador las guarda y las
@@ -78,11 +77,15 @@ export function createSessionCookies(
       ...baseCookieOptions(),
       expires: session.accessTokenExpiresAt,
     });
-    // El refresh vive solo lo que le queda a la sesión de su duración máxima.
-    jar.set(names.refresh, session.refreshToken, {
-      ...baseCookieOptions(),
-      maxAge: remainingAbsoluteSeconds(activity),
-    });
+    if (session.refreshToken) {
+      // Vive solo lo que le queda a la sesión de su duración máxima.
+      jar.set(names.refresh, session.refreshToken, {
+        ...baseCookieOptions(),
+        maxAge: remainingAbsoluteSeconds(activity),
+      });
+    } else {
+      jar.delete(names.refresh);
+    }
     saveActivityCookie(jar, activity);
     jar.delete(names.passwordChange);
     jar.delete(names.mfa);
@@ -128,7 +131,7 @@ export function createSessionCookies(
     deleteSessionCookies(jar);
   }
 
-  // Identificador del navegador que Ecomoda pide en login, MFA y refresh.
+  // Identificador del navegador: se manda al backend en login, MFA y refresh.
   function getOrCreateDeviceId(jar: CookieJar): string {
     const existing = jar.get(names.device);
 
@@ -177,10 +180,9 @@ export function createSessionCookies(
 
 const ACTIVITY_PURPOSE = "session-activity";
 
-const activityPayloadSchema = z.object({
-  s: z.number().int().positive(),
-  a: z.number().int().positive(),
-});
+function isTimestamp(value: unknown): value is number {
+  return Number.isSafeInteger(value) && Number(value) > 0;
+}
 
 export function encodeActivity(
   activity: SessionActivity,
@@ -202,20 +204,18 @@ export function decodeActivity(
 
   if (value === null) return null;
 
-  let json: unknown;
+  let payload: { s?: unknown; a?: unknown } | null;
 
   try {
-    json = JSON.parse(value);
+    payload = JSON.parse(value);
   } catch {
     return null;
   }
 
-  const parsed = activityPayloadSchema.safeParse(json);
-
-  if (!parsed.success) return null;
+  if (!isTimestamp(payload?.s) || !isTimestamp(payload?.a)) return null;
 
   return {
-    startedAt: new Date(parsed.data.s),
-    lastActivityAt: new Date(parsed.data.a),
+    startedAt: new Date(payload.s),
+    lastActivityAt: new Date(payload.a),
   };
 }

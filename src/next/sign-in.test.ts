@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type Ecomoda, EcomodaError } from "../core/ecomoda.js";
+import { type AuthBackend, AuthServiceError } from "../core/backend.js";
 import {
   AUTH_COOKIE,
   aChallenge,
@@ -11,18 +11,20 @@ import {
   jarWith,
   NOW,
   TEST_SECRET,
-  type TestRole,
   testCookies,
 } from "../test-support/fixtures.js";
 import { createSignIn } from "./sign-in.js";
 
-const ecomoda = {
-  login: vi.fn<Ecomoda<TestRole>["login"]>(),
-  verifyMfa: vi.fn<Ecomoda<TestRole>["verifyMfa"]>(),
-  changePassword: vi.fn<Ecomoda<TestRole>["changePassword"]>(),
+type Credentials = { readonly email: string; readonly password: string };
+type Backend = Required<AuthBackend<Credentials>>;
+
+const backend = {
+  login: vi.fn<Backend["login"]>(),
+  verifyMfa: vi.fn<Backend["verifyMfa"]>(),
+  changePassword: vi.fn<Backend["changePassword"]>(),
 };
 const { readSessionCookies } = testCookies;
-const { login, verifyMfa, changePassword } = createSignIn(ecomoda, testCookies);
+const { login, verifyMfa, changePassword } = createSignIn(backend, testCookies);
 
 function loggedErrors(): string {
   return vi.mocked(console.error).mock.calls.flat().map(String).join(" ");
@@ -46,9 +48,9 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   vi.stubEnv("AUTH_SESSION_SECRET", TEST_SECRET);
-  ecomoda.login.mockReset();
-  ecomoda.verifyMfa.mockReset();
-  ecomoda.changePassword.mockReset();
+  backend.login.mockReset();
+  backend.verifyMfa.mockReset();
+  backend.changePassword.mockReset();
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 
@@ -60,23 +62,23 @@ afterEach(() => {
 
 describe("login", () => {
   const credentials = {
-    identifier: "+525500000001",
-    identifierType: "PHONE",
-    password: "Terramoda-Dev#2026",
-    portal: "employee",
-  } as const;
+    email: "ana@example.com",
+    password: "Contrasena-De-Prueba#1",
+  };
 
   it("envía las credenciales con el dispositivo del navegador", async () => {
-    ecomoda.login.mockResolvedValue({ kind: "invalid-credentials" });
+    backend.login.mockResolvedValue({ kind: "invalid-credentials" });
 
     await login(jarWith(), credentials);
 
-    expect(ecomoda.login).toHaveBeenCalledWith(credentials, DEVICE_ID);
+    expect(backend.login).toHaveBeenCalledWith(credentials, {
+      deviceId: DEVICE_ID,
+    });
   });
 
   it("guarda la sesión con el reloj de actividad iniciado ahora", async () => {
     const jar = jarWith();
-    ecomoda.login.mockResolvedValue({
+    backend.login.mockResolvedValue({
       kind: "authenticated",
       session: aSession(),
     });
@@ -92,7 +94,7 @@ describe("login", () => {
 
   it("guarda el reto MFA sin crear sesión", async () => {
     const jar = jarWith();
-    ecomoda.login.mockResolvedValue({
+    backend.login.mockResolvedValue({
       kind: "mfa-required",
       challenge: aChallenge(),
     });
@@ -109,7 +111,7 @@ describe("login", () => {
 
   it("guarda solo la sesión restringida cuando la contraseña es temporal", async () => {
     const jar = jarWith();
-    ecomoda.login.mockResolvedValue({
+    backend.login.mockResolvedValue({
       kind: "password-change-required",
       session: aPasswordChangeSession(),
     });
@@ -129,7 +131,7 @@ describe("login", () => {
       "password-change-required",
     ],
   ] as const)("nunca devuelve tokens a quien la llama (%#)", async (result, kind) => {
-    ecomoda.login.mockResolvedValue(result);
+    backend.login.mockResolvedValue(result);
 
     await expect(login(jarWith(), credentials)).resolves.toEqual({ kind });
   });
@@ -137,20 +139,21 @@ describe("login", () => {
   it.each([
     { kind: "invalid-credentials" },
     { kind: "locked" },
+    { kind: "rejected", reason: "email-not-verified" },
     { kind: "rate-limited", retryAfterSeconds: 10 },
   ] as const)("devuelve $kind sin guardar nada", async (outcome) => {
     const jar = jarWith();
-    ecomoda.login.mockResolvedValue(outcome);
+    backend.login.mockResolvedValue(outcome);
 
     await expect(login(jar, credentials)).resolves.toEqual(outcome);
     expect(noSessionCookiesWritten(jar)).toBe(true);
   });
 
-  it("devuelve unavailable y registra solo nombre y mensaje cuando Ecomoda falla", async () => {
+  it("devuelve unavailable y registra solo nombre y mensaje cuando el servicio falla", async () => {
     const jar = jarWith();
     const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
-    ecomoda.login.mockRejectedValue(
-      new EcomodaError("caído", { cause: new Error("detalle-sensible") }),
+    backend.login.mockRejectedValue(
+      new AuthServiceError("caído", { cause: new Error("detalle-sensible") }),
     );
 
     await expect(login(jar, credentials)).resolves.toEqual({
@@ -163,7 +166,7 @@ describe("login", () => {
   });
 
   it("vuelve a lanzar los errores inesperados", async () => {
-    ecomoda.login.mockRejectedValue(new TypeError("bug"));
+    backend.login.mockRejectedValue(new TypeError("bug"));
 
     await expect(login(jarWith(), credentials)).rejects.toBeInstanceOf(
       TypeError,
@@ -172,28 +175,28 @@ describe("login", () => {
 });
 
 describe("verifyMfa", () => {
-  it("devuelve no-challenge sin llamar a Ecomoda si no hay reto guardado", async () => {
+  it("devuelve no-challenge sin llamar al servicio si no hay reto guardado", async () => {
     await expect(verifyMfa(jarWith(), "123456")).resolves.toEqual({
       kind: "no-challenge",
     });
-    expect(ecomoda.verifyMfa).not.toHaveBeenCalled();
+    expect(backend.verifyMfa).not.toHaveBeenCalled();
   });
 
   it("envía el reto guardado, el código y el mismo dispositivo del login", async () => {
-    ecomoda.verifyMfa.mockResolvedValue({ kind: "invalid-code" });
+    backend.verifyMfa.mockResolvedValue({ kind: "invalid-code" });
 
     await verifyMfa(jarWith({ mfaToken: "mfa-token-1" }), "A1B2-C3D4E5");
 
-    expect(ecomoda.verifyMfa).toHaveBeenCalledWith(
+    expect(backend.verifyMfa).toHaveBeenCalledWith(
       "mfa-token-1",
       "A1B2-C3D4E5",
-      DEVICE_ID,
+      { deviceId: DEVICE_ID },
     );
   });
 
   it("crea la sesión, inicia el reloj de actividad y elimina el reto", async () => {
     const jar = jarWith({ mfaToken: "mfa-token-1" });
-    ecomoda.verifyMfa.mockResolvedValue({
+    backend.verifyMfa.mockResolvedValue({
       kind: "authenticated",
       session: aSession(),
     });
@@ -210,7 +213,7 @@ describe("verifyMfa", () => {
 
   it("guarda la sesión restringida si además hay contraseña temporal", async () => {
     const jar = jarWith({ mfaToken: "mfa-token-1" });
-    ecomoda.verifyMfa.mockResolvedValue({
+    backend.verifyMfa.mockResolvedValue({
       kind: "password-change-required",
       session: aPasswordChangeSession(),
     });
@@ -227,15 +230,15 @@ describe("verifyMfa", () => {
     { kind: "rate-limited", retryAfterSeconds: 5 },
   ] as const)("devuelve $kind y conserva el reto para reintentar", async (outcome) => {
     const jar = jarWith({ mfaToken: "mfa-token-1" });
-    ecomoda.verifyMfa.mockResolvedValue(outcome);
+    backend.verifyMfa.mockResolvedValue(outcome);
 
     await expect(verifyMfa(jar, "123456")).resolves.toEqual(outcome);
     expect(jar.get(AUTH_COOKIE.mfa)).toBe("mfa-token-1");
     expect(noSessionCookiesWritten(jar)).toBe(true);
   });
 
-  it("devuelve unavailable cuando Ecomoda falla", async () => {
-    ecomoda.verifyMfa.mockRejectedValue(new EcomodaError("caído"));
+  it("devuelve unavailable cuando el servicio falla", async () => {
+    backend.verifyMfa.mockRejectedValue(new AuthServiceError("caído"));
 
     await expect(
       verifyMfa(jarWith({ mfaToken: "mfa-token-1" }), "123456"),
@@ -243,7 +246,7 @@ describe("verifyMfa", () => {
   });
 
   it("vuelve a lanzar los errores inesperados", async () => {
-    ecomoda.verifyMfa.mockRejectedValue(new TypeError("bug"));
+    backend.verifyMfa.mockRejectedValue(new TypeError("bug"));
 
     await expect(
       verifyMfa(jarWith({ mfaToken: "mfa-token-1" }), "123456"),
@@ -255,21 +258,21 @@ describe("changePassword", () => {
   const restricted = () =>
     jarWith({ passwordChangeToken: "restricted-access-1" });
 
-  it("devuelve expired sin llamar a Ecomoda si la sesión restringida venció", async () => {
+  it("devuelve expired sin llamar al servicio si la sesión restringida venció", async () => {
     await expect(changePassword(jarWith(), "vieja", "nueva")).resolves.toEqual({
       kind: "expired",
     });
-    expect(ecomoda.changePassword).not.toHaveBeenCalled();
+    expect(backend.changePassword).not.toHaveBeenCalled();
   });
 
   it("autentica con el token restringido", async () => {
-    ecomoda.changePassword.mockResolvedValue({
+    backend.changePassword.mockResolvedValue({
       kind: "wrong-current-password",
     });
 
     await changePassword(restricted(), "vieja", "nueva");
 
-    expect(ecomoda.changePassword).toHaveBeenCalledWith(
+    expect(backend.changePassword).toHaveBeenCalledWith(
       "restricted-access-1",
       "vieja",
       "nueva",
@@ -278,7 +281,7 @@ describe("changePassword", () => {
 
   it("borra las cookies de sesión después de un cambio exitoso", async () => {
     const jar = restricted();
-    ecomoda.changePassword.mockResolvedValue({ kind: "changed" });
+    backend.changePassword.mockResolvedValue({ kind: "changed" });
 
     await expect(changePassword(jar, "vieja", "nueva")).resolves.toEqual({
       kind: "changed",
@@ -292,7 +295,7 @@ describe("changePassword", () => {
     { kind: "rate-limited", retryAfterSeconds: 3 },
   ] as const)("devuelve $kind y conserva la sesión restringida", async (outcome) => {
     const jar = restricted();
-    ecomoda.changePassword.mockResolvedValue(outcome);
+    backend.changePassword.mockResolvedValue(outcome);
 
     await expect(changePassword(jar, "vieja", "nueva")).resolves.toEqual(
       outcome,
@@ -301,9 +304,9 @@ describe("changePassword", () => {
     expect(jar.deleted).toEqual([]);
   });
 
-  it("devuelve unavailable sin borrar la sesión restringida cuando Ecomoda falla", async () => {
+  it("devuelve unavailable sin borrar la sesión restringida cuando el servicio falla", async () => {
     const jar = restricted();
-    ecomoda.changePassword.mockRejectedValue(new EcomodaError("caído"));
+    backend.changePassword.mockRejectedValue(new AuthServiceError("caído"));
 
     await expect(changePassword(jar, "vieja", "nueva")).resolves.toEqual({
       kind: "unavailable",
@@ -312,10 +315,23 @@ describe("changePassword", () => {
   });
 
   it("vuelve a lanzar los errores inesperados", async () => {
-    ecomoda.changePassword.mockRejectedValue(new TypeError("bug"));
+    backend.changePassword.mockRejectedValue(new TypeError("bug"));
 
     await expect(
       changePassword(restricted(), "vieja", "nueva"),
     ).rejects.toBeInstanceOf(TypeError);
+  });
+});
+
+describe("un backend que solo tiene login", () => {
+  const minimal = createSignIn({ login: backend.login }, testCookies);
+
+  it("falla diciendo qué falta, en lugar de fingir que el servicio no responde", async () => {
+    await expect(
+      minimal.verifyMfa(jarWith({ mfaToken: "mfa-token-1" }), "123456"),
+    ).rejects.toThrow("el backend no tiene verifyMfa");
+    await expect(
+      minimal.changePassword(jarWith(), "vieja", "nueva"),
+    ).rejects.toThrow("el backend no tiene changePassword");
   });
 });

@@ -12,7 +12,7 @@ const session = {
 
 const authProxy = createAuthProxy({
   loginPath: "/login",
-  publicPaths: ["/verify-identity", "/change-password", "/onboarding"],
+  publicPaths: ["/verify-identity", "/change-password", "/sign-up"],
   resolveRequestSession: session.resolveRequestSession,
 });
 
@@ -53,9 +53,9 @@ describe("authProxy", () => {
     "/change-password",
     "/verify-identity",
     "/verify-identity/paso-2",
-    "/onboarding",
-    "/onboarding/capture",
-    "/onboarding/un-token-de-liga",
+    "/sign-up",
+    "/sign-up/capture",
+    "/sign-up/un-token-de-liga",
   ])("deja pasar la ruta pública %s sin resolver la sesión", async (path) => {
     const response = await authProxy(request(path));
 
@@ -68,8 +68,8 @@ describe("authProxy", () => {
     "/loginx",
     "/change-passwordx",
     "/admin/login",
-    "/onboardingx",
-    "/admin/onboarding",
+    "/sign-upx",
+    "/admin/sign-up",
   ])("no trata %s como ruta pública", async (path) => {
     resolveWith({ kind: "anonymous" });
 
@@ -82,7 +82,7 @@ describe("authProxy", () => {
   it("permite el acceso autenticado con Cache-Control privado y sin almacenamiento", async () => {
     resolveWith({
       kind: "authenticated",
-      user: { id: "user-1", role: "employee" },
+      user: { id: "user-1", role: "member" },
     });
 
     const response = await authProxy(request("/"));
@@ -93,7 +93,7 @@ describe("authProxy", () => {
 
   it("aplica a la respuesta las cookies renovadas por el caso de uso", async () => {
     resolveWith(
-      { kind: "authenticated", user: { id: "user-1", role: "employee" } },
+      { kind: "authenticated", user: { id: "user-1", role: "member" } },
       (jar) =>
         jar.set(AUTH_COOKIE.access, "renovado", {
           httpOnly: true,
@@ -151,7 +151,7 @@ describe("authProxy", () => {
     expect(header).toContain("Max-Age=0");
   });
 
-  it("responde 503 con Retry-After, sin redirigir y sin cerrar la sesión, cuando Ecomoda no está disponible", async () => {
+  it("responde 503 con Retry-After, sin redirigir y sin cerrar la sesión, cuando el servicio no está disponible", async () => {
     resolveWith({ kind: "unavailable" });
 
     const response = await authProxy(request("/"));
@@ -161,6 +161,18 @@ describe("authProxy", () => {
     expect(response.headers.get("location")).toBeNull();
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("muestra el texto del proyecto cuando el servicio no está disponible", async () => {
+    const proxy = createAuthProxy({
+      loginPath: "/login",
+      publicPaths: [],
+      unavailableMessage: "Try again later.",
+      resolveRequestSession: session.resolveRequestSession,
+    });
+    resolveWith({ kind: "unavailable" });
+
+    expect(await (await proxy(request("/"))).text()).toBe("Try again later.");
   });
 
   it("usa el login configurado y lo trata como público", async () => {

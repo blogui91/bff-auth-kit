@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getSessionSecret } from "./config.js";
+import { getSessionSecret } from "./session-secret.js";
 
 const VALID_SECRET = "a".repeat(43);
 const SHORT_SECRET = "a".repeat(42);
