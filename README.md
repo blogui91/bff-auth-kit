@@ -26,11 +26,12 @@ Requisitos: Next 16, React 19 y Zod 4.
 
 ### 1. Instalar
 
-Cuando el paquete esté en su repo privado (cambia `ORGANIZACION` por la real):
-
 ```bash
-npm install "git+ssh://git@github.com/ORGANIZACION/ecomoda-auth-kit.git#v0.1.0"
+npm install "git+https://github.com/blogui91/ecomoda-auth-kit.git#v0.1.0"
 ```
+
+El repo es privado: la cuenta de GitHub de esa computadora, y la del CI, necesitan permiso de
+lectura. Si usas llaves SSH, cambia el inicio por `git+ssh://git@github.com/`.
 
 Al instalar desde git, npm compila el paquete. Si la empresa bloquea los scripts de npm, genera
 un archivo con `npm pack` en este repo e instala ese `.tgz`.

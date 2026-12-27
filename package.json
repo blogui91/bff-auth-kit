@@ -4,6 +4,10 @@
   "description": "Autenticación contra Ecomoda para apps Next.js (BFF): sesión en cookies HttpOnly, MFA, cambio de contraseña y proxy.",
   "private": true,
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blogui91/ecomoda-auth-kit.git"
+  },
   "type": "module",
   "sideEffects": false,
   "files": [
